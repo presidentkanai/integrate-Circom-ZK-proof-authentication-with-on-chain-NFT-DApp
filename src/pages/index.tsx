@@ -440,14 +440,20 @@ const resolveImageUrl = (nft: any) => {
   return rawUrl;
 };
 
-async function hashName(poseidon: any, nameStr: string) {
+// 氏名 → UTF-8 バイト列 → 有限体の要素（10進文字列）。
+// 回路の秘密入力 name と、Poseidon ハッシュの入力の両方にこの値を使う。
+function nameToField(poseidon: any, nameStr: string): string {
   const encoder = new TextEncoder();
   const bytes = encoder.encode(nameStr.trim());
   let num = BigInt(0);
   for (let i = 0; i < bytes.length; i++) {
     num = (num << BigInt(8)) + BigInt(bytes[i]);
   }
-  return poseidon.F.toString(poseidon([num]));
+  return poseidon.F.toString(poseidon.F.e(num));
+}
+
+function hashName(poseidon: any, nameStr: string): string {
+  return poseidon.F.toString(poseidon([BigInt(nameToField(poseidon, nameStr))]));
 }
 
 export default function Home() {
@@ -508,14 +514,15 @@ export default function Home() {
         throw new Error("指定されたオンチェーンNFTのメタデータに 'Owner Name' 属性が存在しません。");
       }
 
-      // 3. Poseidon ハッシュ値の計算
+      // 3. 公開入力：登録されている所有者名の Poseidon ハッシュ
       const poseidon = await buildPoseidon();
-      const myNameHash = await hashName(poseidon, userName);
-      const ownerNameHash = await hashName(poseidon, onChainOwnerName);
+      const ownerNameHash = hashName(poseidon, onChainOwnerName);
 
       // 4. Circom 回路への入力パラメーター
+      //    秘密入力は「入力された氏名そのもの」。ハッシュは回路の中で計算され、
+      //    ownerNameHash と一致しない限りウィットネス（証明）は作れない。
       const circuitInputs = {
-        myNameHash: myNameHash,
+        name: nameToField(poseidon, userName),
         ownerNameHash: ownerNameHash
       };
 
@@ -533,7 +540,13 @@ export default function Home() {
       }
     } catch (err: any) {
       console.error("ZK証明エラー:", err);
-      setZkError(err.message || "入力された名前とオンチェーンNFTの Owner Name が一致しません（数学的制約エラー）。");
+      // 氏名が一致しないと、回路の制約 Poseidon(name) === ownerNameHash を満たせず "Assert Failed" になる
+      const message = String(err?.message || "");
+      setZkError(
+        !message || message.includes("Assert Failed")
+          ? "入力された名前とオンチェーンNFTの Owner Name が一致しません（数学的制約エラー）。"
+          : message
+      );
     } finally {
       setZkLoading(false);
     }
