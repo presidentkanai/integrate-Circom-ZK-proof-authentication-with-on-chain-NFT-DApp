@@ -36,3 +36,6 @@ yarn-error.log*
 
 # typescript
 *.tsbuildinfo
+
+# zk circuit build output (regenerate with circuits/build.sh)
+/circuits/build/
