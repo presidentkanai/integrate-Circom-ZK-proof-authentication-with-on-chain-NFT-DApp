@@ -1,9 +1,15 @@
 import { ConnectButton } from '@rainbow-me/rainbowkit';
 import { useAccount, useWriteContract } from 'wagmi';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Alchemy, Network } from 'alchemy-sdk';
 import * as snarkjs from 'snarkjs';
 import { buildPoseidon } from 'circomlibjs';
+import GoogleSignInButton from '../components/GoogleSignInButton';
+import { verifyGoogleIdToken, type GoogleIdentity } from '../lib/googleIdToken';
+import { hashOwnerId, ownerIdAttributes, OWNER_ID_VKEY, proveOwnerId, randomSalt, readOwnerIdRecord, type OwnerIdRecord } from '../lib/ownerId';
+
+// Google ログインのクライアントID。未設定のときは、アカウントIDを手で入力するテスト用モードになる。
+const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || '';
 
 // 🌟 1. 最新の中古車価格予測モデル（全データを直接埋め込み）
 const priceModel = {
@@ -464,6 +470,23 @@ export default function Home() {
   const [targetContract, setTargetContract] = useState('');
   const [targetTokenId, setTargetTokenId] = useState('');
 
+  // 🔒 確認の方法：'account' = アカウントID（Google ログイン）、'name' = 氏名（従来方式）
+  const [authMode, setAuthMode] = useState<'account' | 'name'>('account');
+  const [googleIdentity, setGoogleIdentity] = useState<GoogleIdentity | null>(null);
+  const [manualAccountId, setManualAccountId] = useState('');   // クライアントID未設定時のテスト用
+  const [verifiedBy, setVerifiedBy] = useState('');               // 認証後の表示用
+  const [registration, setRegistration] = useState<OwnerIdRecord | null>(null);
+  const [registrationCopied, setRegistrationCopied] = useState(false);
+
+  // URL に ?contract=0x...&tokenId=1 が付いていれば、入力欄に入れておく（リンクやQRコードから開いた場合）
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const contract = params.get('contract');
+    const tokenId = params.get('tokenId');
+    if (contract) setTargetContract(contract);
+    if (tokenId) setTargetTokenId(tokenId);
+  }, []);
+
   // 🔒 ZK認証状態および認証通過NFTデータ
   const [isZkAuthenticated, setIsZkAuthenticated] = useState(false);
   const [verifiedNft, setVerifiedNft] = useState<any>(null);
@@ -482,10 +505,19 @@ export default function Home() {
   const { writeContract, isPending, isSuccess, data: txHash } = useWriteContract();
 
   // 🔒 オンチェーンNFTメタデータ取得 ＆ ZK証明実行
-  const handleZkAuth = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!userName.trim() || !targetContract.trim() || !targetTokenId.trim()) {
-      alert("「あなたの名前」「コントラクトアドレス」「トークンID」をすべて入力してください。");
+  //    mode 'account': アカウントIDを秘密入力にする回路（owner_id_verifier）。証明の検証までブラウザで行う。
+  //    mode 'name'   : 氏名を秘密入力にする回路（owner_verifier）。従来方式。
+  const authenticate = async (mode: 'account' | 'name', accountId: string, label: string) => {
+    if (!targetContract.trim() || !targetTokenId.trim()) {
+      alert("「コントラクトアドレス」と「トークンID」を入力してください。");
+      return;
+    }
+    if (mode === 'name' && !userName.trim()) {
+      alert("「あなたの名前」を入力してください。");
+      return;
+    }
+    if (mode === 'account' && !accountId) {
+      alert(GOOGLE_CLIENT_ID ? "先に Google でログインしてください。" : "アカウントIDを入力してください。");
       return;
     }
 
@@ -496,59 +528,124 @@ export default function Home() {
       // 1. Alchemyから実データのオンチェーンNFTメタデータを取得
       const fetchedNft = await alchemy.nft.getNftMetadata(targetContract.trim(), targetTokenId.trim());
       const rawMetadata = fetchedNft.raw?.metadata || (fetchedNft as any).rawMetadata || {};
-
-      // 2. メタデータの attributes から "Owner Name" を抽出
-      let onChainOwnerName = "";
-      if (Array.isArray(rawMetadata.attributes)) {
-        const ownerAttr = rawMetadata.attributes.find(
-          (attr: any) => attr.trait_type?.toLowerCase() === "owner name" || attr.trait_type?.toLowerCase() === "owner"
-        );
-        if (ownerAttr) onChainOwnerName = String(ownerAttr.value);
-      }
-
-      if (!onChainOwnerName && rawMetadata.owner_name) {
-        onChainOwnerName = String(rawMetadata.owner_name);
-      }
-
-      if (!onChainOwnerName) {
-        throw new Error("指定されたオンチェーンNFTのメタデータに 'Owner Name' 属性が存在しません。");
-      }
-
-      // 3. 公開入力：登録されている所有者名の Poseidon ハッシュ
       const poseidon = await buildPoseidon();
-      const ownerNameHash = hashName(poseidon, onChainOwnerName);
 
-      // 4. Circom 回路への入力パラメーター
-      //    秘密入力は「入力された氏名そのもの」。ハッシュは回路の中で計算され、
-      //    ownerNameHash と一致しない限りウィットネス（証明）は作れない。
-      const circuitInputs = {
-        name: nameToField(poseidon, userName),
-        ownerNameHash: ownerNameHash
-      };
+      if (mode === 'account') {
+        // 2. メタデータから、発行時に登録された "Owner ID Hash" と "Owner ID Salt" を読む
+        const record = readOwnerIdRecord(rawMetadata);
+        if (!record) {
+          throw new Error("このNFTのメタデータには 'Owner ID Hash' と 'Owner ID Salt' が登録されていません。「名前で確認」を使うか、発行者に登録を依頼してください。");
+        }
 
-      // 5. ローカルの snarkjs で ZK Proof を計算
-      const { proof, publicSignals } = await snarkjs.groth16.fullProve(
-        circuitInputs,
-        "/zk/owner_verifier.wasm",
-        "/zk/owner_verifier_final.zkey"
-      );
+        // 3. アカウントIDを秘密入力にして証明を作り、検証鍵で検証する。
+        //    アカウントIDが違えば Poseidon(accountId, salt) === ownerIdHash を満たせず、証明は作れない。
+        const verified = await proveOwnerId(snarkjs, poseidon, accountId, record, async () => {
+          const response = await fetch(OWNER_ID_VKEY);
+          if (!response.ok) throw new Error("検証鍵を読み込めませんでした。");
+          return response.json();
+        });
+        if (!verified) throw new Error("証明を検証できませんでした。");
+      } else {
+        // 2. メタデータの attributes から "Owner Name" を抽出
+        let onChainOwnerName = "";
+        if (Array.isArray(rawMetadata.attributes)) {
+          const ownerAttr = rawMetadata.attributes.find(
+            (attr: any) => attr.trait_type?.toLowerCase() === "owner name" || attr.trait_type?.toLowerCase() === "owner"
+          );
+          if (ownerAttr) onChainOwnerName = String(ownerAttr.value);
+        }
+
+        if (!onChainOwnerName && rawMetadata.owner_name) {
+          onChainOwnerName = String(rawMetadata.owner_name);
+        }
+
+        if (!onChainOwnerName) {
+          throw new Error("指定されたオンチェーンNFTのメタデータに 'Owner Name' 属性が存在しません。");
+        }
+
+        // 3. 公開入力：登録されている所有者名の Poseidon ハッシュ
+        const ownerNameHash = hashName(poseidon, onChainOwnerName);
+
+        // 4. Circom 回路への入力パラメーター
+        //    秘密入力は「入力された氏名そのもの」。ハッシュは回路の中で計算され、
+        //    ownerNameHash と一致しない限りウィットネス（証明）は作れない。
+        const circuitInputs = {
+          name: nameToField(poseidon, userName),
+          ownerNameHash: ownerNameHash
+        };
+
+        // 5. ローカルの snarkjs で ZK Proof を計算
+        const { proof, publicSignals } = await snarkjs.groth16.fullProve(
+          circuitInputs,
+          "/zk/owner_verifier.wasm",
+          "/zk/owner_verifier_final.zkey"
+        );
+        if (!proof || !publicSignals) throw new Error("証明を作れませんでした。");
+      }
 
       // 6. 認証成功時：該当するNFTデータをセットして認証通過
-      if (proof && publicSignals) {
-        setVerifiedNft(fetchedNft);
-        setIsZkAuthenticated(true);
-      }
+      setVerifiedBy(label);
+      setVerifiedNft(fetchedNft);
+      setIsZkAuthenticated(true);
     } catch (err: any) {
       console.error("ZK証明エラー:", err);
-      // 氏名が一致しないと、回路の制約 Poseidon(name) === ownerNameHash を満たせず "Assert Failed" になる
+      // 秘密入力が登録値と合わないと、回路の制約を満たせず "Assert Failed" になる
       const message = String(err?.message || "");
-      setZkError(
-        !message || message.includes("Assert Failed")
-          ? "入力された名前とオンチェーンNFTの Owner Name が一致しません（数学的制約エラー）。"
-          : message
-      );
+      const mismatch = mode === 'account'
+        ? "このアカウントは、このNFTの所有者として登録されていません（数学的制約エラー）。"
+        : "入力された名前とオンチェーンNFTの Owner Name が一致しません（数学的制約エラー）。";
+      setZkError(!message || message.includes("Assert Failed") ? mismatch : message);
     } finally {
       setZkLoading(false);
+    }
+  };
+
+  const currentAccountId = () => (GOOGLE_CLIENT_ID ? googleIdentity?.sub ?? '' : manualAccountId.trim());
+  const currentAccountLabel = () => (GOOGLE_CLIENT_ID ? googleIdentity?.email || 'Google アカウント' : 'アカウントID（テスト入力）');
+
+  const handleZkAuth = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (authMode === 'account') authenticate('account', currentAccountId(), currentAccountLabel());
+    else authenticate('name', '', userName);
+  };
+
+  // Google ログインの結果（ID トークン）を検証し、アカウントIDを取り出す。
+  // コントラクトアドレスとトークンIDが入っていれば、そのまま証明まで進む（利用者の入力は不要）。
+  const handleGoogleCredential = async (idToken: string) => {
+    setZkError('');
+    try {
+      const identity = await verifyGoogleIdToken(idToken, GOOGLE_CLIENT_ID);
+      setGoogleIdentity(identity);
+      setRegistration(null);
+      if (targetContract.trim() && targetTokenId.trim()) {
+        await authenticate('account', identity.sub, identity.email || 'Google アカウント');
+      }
+    } catch (err: any) {
+      setGoogleIdentity(null);
+      setZkError(String(err?.message || "Google ログインを確認できませんでした。"));
+    }
+  };
+
+  // 所有者として登録するための値（Owner ID Hash / Owner ID Salt）を作る。発行者に渡してメタデータへ入れてもらう。
+  const handleCreateRegistration = async () => {
+    const accountId = currentAccountId();
+    if (!accountId) {
+      alert(GOOGLE_CLIENT_ID ? "先に Google でログインしてください。" : "アカウントIDを入力してください。");
+      return;
+    }
+    const poseidon = await buildPoseidon();
+    const salt = randomSalt();
+    setRegistration({ hash: hashOwnerId(poseidon, accountId, salt), salt });
+    setRegistrationCopied(false);
+  };
+
+  const registrationText = registration ? JSON.stringify(ownerIdAttributes(registration), null, 2) : '';
+  const handleCopyRegistration = async () => {
+    try {
+      await navigator.clipboard.writeText(registrationText);
+      setRegistrationCopied(true);
+    } catch {
+      setRegistrationCopied(false);
     }
   };
 
@@ -582,51 +679,100 @@ export default function Home() {
 
   // 🔒 未認証時：ZKゲート認証画面
   if (!isZkAuthenticated) {
+    const inputStyle = { width: '100%', padding: '12px', borderRadius: '8px', border: '1px solid #475569', backgroundColor: '#0f172a', color: 'white', fontSize: '15px', boxSizing: 'border-box' as const };
+    const labelStyle = { display: 'block', color: '#cbd5e1', fontSize: '12px', marginBottom: '5px', fontWeight: 'bold' as const };
+    const modeButton = (mode: 'account' | 'name', text: string) => (
+      <button
+        type="button"
+        onClick={() => { setAuthMode(mode); setZkError(''); }}
+        aria-pressed={authMode === mode}
+        style={{ flex: 1, padding: '10px 8px', fontSize: '13px', fontWeight: 'bold', borderRadius: '8px', cursor: 'pointer', border: authMode === mode ? '1px solid #3b82f6' : '1px solid #475569', backgroundColor: authMode === mode ? '#1d4ed8' : '#0f172a', color: authMode === mode ? 'white' : '#94a3b8' }}
+      >
+        {text}
+      </button>
+    );
+
     return (
       <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '100vh', backgroundColor: '#0f172a', fontFamily: 'sans-serif', padding: '20px' }}>
         <div style={{ backgroundColor: '#1e293b', padding: '40px', borderRadius: '16px', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.5)', maxWidth: '520px', width: '100%', textAlign: 'center', border: '1px solid #334155' }}>
           <div style={{ fontSize: '48px', marginBottom: '10px' }}>🏎️</div>
           <h2 style={{ margin: '0 0 10px 0', fontSize: '22px', color: '#f8fafc' }}>ゼロ知識認証 (ZKP) 車検証アクセス</h2>
-          <p style={{ color: '#94a3b8', fontSize: '13px', lineHeight: '1.5', marginBottom: '25px' }}>
-            名前テキストを外部へ公開せず、実際のオンチェーン車検証NFTの所有者属性(Owner Name)と一致することをローカルで数学的に証明します。
+          <p style={{ color: '#94a3b8', fontSize: '13px', lineHeight: '1.5', marginBottom: '20px' }}>
+            Google アカウント（または名前）を外部へ公開せず、オンチェーン車検証NFTに登録された所有者と一致することをローカルで数学的に証明します。
           </p>
 
+          <div style={{ display: 'flex', gap: '8px', marginBottom: '20px' }}>
+            {modeButton('account', 'Google アカウントで確認')}
+            {modeButton('name', '名前で確認（従来方式）')}
+          </div>
+
           <form onSubmit={handleZkAuth} style={{ textAlign: 'left' }}>
-            <div style={{ marginBottom: '15px' }}>
-              <label style={{ display: 'block', color: '#cbd5e1', fontSize: '12px', marginBottom: '5px', fontWeight: 'bold' }}>1. あなたの名前</label>
-              <input 
-                type="text" 
-                placeholder="例: 遠雷 琥珀 / 大輔 / ランドカルリジオン" 
-                value={userName} 
-                onChange={(e) => setUserName(e.target.value)}
-                style={{ width: '100%', padding: '12px', borderRadius: '8px', border: '1px solid #475569', backgroundColor: '#0f172a', color: 'white', fontSize: '15px', boxSizing: 'border-box' }}
-              />
-            </div>
+            {authMode === 'account' ? (
+              <div style={{ marginBottom: '15px' }}>
+                <label style={labelStyle}>1. Google アカウント</label>
+                {GOOGLE_CLIENT_ID ? (
+                  googleIdentity ? (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', padding: '12px', borderRadius: '8px', border: '1px solid #166534', backgroundColor: '#052e16', color: '#bbf7d0', fontSize: '13px' }}>
+                      <span>✅ {googleIdentity.email || 'Google アカウント'} でログイン中</span>
+                      <button type="button" onClick={() => { setGoogleIdentity(null); setRegistration(null); }} style={{ background: 'none', border: 'none', color: '#93c5fd', fontSize: '12px', cursor: 'pointer', textDecoration: 'underline', padding: 0 }}>
+                        別のアカウントにする
+                      </button>
+                    </div>
+                  ) : (
+                    <GoogleSignInButton clientId={GOOGLE_CLIENT_ID} onCredential={handleGoogleCredential} onError={(message) => setZkError(message)} />
+                  )
+                ) : (
+                  <>
+                    <input
+                      type="text"
+                      placeholder="例: 104857600123456789012"
+                      value={manualAccountId}
+                      onChange={(e) => { setManualAccountId(e.target.value); setRegistration(null); }}
+                      style={inputStyle}
+                    />
+                    <p style={{ color: '#fbbf24', fontSize: '11px', lineHeight: '1.5', margin: '6px 0 0 0' }}>
+                      テスト用モード：Google のクライアントID（NEXT_PUBLIC_GOOGLE_CLIENT_ID）が未設定のため、アカウントIDを手で入力します。設定すると、ここが「Google でログイン」ボタンに変わります。
+                    </p>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div style={{ marginBottom: '15px' }}>
+                <label style={labelStyle}>1. あなたの名前</label>
+                <input
+                  type="text"
+                  placeholder="例: 遠雷 琥珀 / 大輔 / ランドカルリジオン"
+                  value={userName}
+                  onChange={(e) => setUserName(e.target.value)}
+                  style={inputStyle}
+                />
+              </div>
+            )}
 
             <div style={{ marginBottom: '15px' }}>
-              <label style={{ display: 'block', color: '#cbd5e1', fontSize: '12px', marginBottom: '5px', fontWeight: 'bold' }}>2. 検証対象NFTのコントラクトアドレス</label>
-              <input 
-                type="text" 
-                placeholder="0x..." 
-                value={targetContract} 
+              <label style={labelStyle}>2. 検証対象NFTのコントラクトアドレス</label>
+              <input
+                type="text"
+                placeholder="0x..."
+                value={targetContract}
                 onChange={(e) => setTargetContract(e.target.value)}
-                style={{ width: '100%', padding: '12px', borderRadius: '8px', border: '1px solid #475569', backgroundColor: '#0f172a', color: 'white', fontSize: '15px', boxSizing: 'border-box' }}
+                style={inputStyle}
               />
             </div>
 
             <div style={{ marginBottom: '25px' }}>
-              <label style={{ display: 'block', color: '#cbd5e1', fontSize: '12px', marginBottom: '5px', fontWeight: 'bold' }}>3. トークンID</label>
-              <input 
-                type="text" 
-                placeholder="例: 1" 
-                value={targetTokenId} 
+              <label style={labelStyle}>3. トークンID</label>
+              <input
+                type="text"
+                placeholder="例: 1"
+                value={targetTokenId}
                 onChange={(e) => setTargetTokenId(e.target.value)}
-                style={{ width: '100%', padding: '12px', borderRadius: '8px', border: '1px solid #475569', backgroundColor: '#0f172a', color: 'white', fontSize: '15px', boxSizing: 'border-box' }}
+                style={inputStyle}
               />
             </div>
 
-            <button 
-              type="submit" 
+            <button
+              type="submit"
               disabled={zkLoading}
               style={{ width: '100%', padding: '14px', backgroundColor: zkLoading ? '#64748b' : '#2563eb', color: 'white', border: 'none', borderRadius: '8px', fontSize: '16px', fontWeight: 'bold', cursor: zkLoading ? 'not-allowed' : 'pointer', transition: '0.2s' }}
             >
@@ -635,7 +781,27 @@ export default function Home() {
           </form>
 
           {zkError && (
-            <p style={{ color: '#f87171', fontSize: '13px', marginTop: '20px', lineHeight: '1.4', textAlign: 'center' }}>{zkError}</p>
+            <p role="alert" data-testid="zk-error" style={{ color: '#f87171', fontSize: '13px', marginTop: '20px', lineHeight: '1.4', textAlign: 'center' }}>{zkError}</p>
+          )}
+
+          {authMode === 'account' && (
+            <details style={{ marginTop: '25px', textAlign: 'left', borderTop: '1px solid #334155', paddingTop: '15px' }}>
+              <summary style={{ color: '#cbd5e1', fontSize: '13px', fontWeight: 'bold', cursor: 'pointer' }}>はじめての方：所有者として登録するための値を作る</summary>
+              <p style={{ color: '#94a3b8', fontSize: '12px', lineHeight: '1.6', margin: '10px 0' }}>
+                上でログイン（または入力）したアカウントから、登録用の2つの値を作ります。これを発行者に渡し、NFTのメタデータの attributes に入れてもらってください。アカウントそのものは、この値からは分かりません。
+              </p>
+              <button type="button" onClick={handleCreateRegistration} style={{ padding: '10px 16px', backgroundColor: '#0f766e', color: 'white', border: 'none', borderRadius: '8px', fontSize: '13px', fontWeight: 'bold', cursor: 'pointer' }}>
+                登録用の値を作る
+              </button>
+              {registration && (
+                <>
+                  <pre data-testid="owner-id-registration" style={{ marginTop: '12px', padding: '12px', borderRadius: '8px', backgroundColor: '#0f172a', border: '1px solid #475569', color: '#e2e8f0', fontSize: '11px', lineHeight: '1.5', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{registrationText}</pre>
+                  <button type="button" onClick={handleCopyRegistration} style={{ padding: '8px 14px', backgroundColor: '#334155', color: 'white', border: 'none', borderRadius: '8px', fontSize: '12px', cursor: 'pointer' }}>
+                    {registrationCopied ? "コピーしました" : "コピーする"}
+                  </button>
+                </>
+              )}
+            </details>
           )}
         </div>
       </div>
@@ -663,7 +829,7 @@ export default function Home() {
       {/* ZK証明成功ステータスバー */}
       <div style={{ backgroundColor: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '8px', padding: '14px 20px', marginBottom: '30px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '13px', color: '#065f46', textAlign: 'left' }}>
         <div>
-          🎉 <strong>ゼロ知識証明成功:</strong> ユーザー「<strong>{userName}</strong>」の所有権が確認されました。
+          🎉 <strong>ゼロ知識証明成功:</strong> ユーザー「<strong>{verifiedBy}</strong>」の所有権が確認されました。
           {pdfAttribute && (
             <a href={pdfAttribute.value} target="_blank" rel="noreferrer" style={{ marginLeft: '15px', color: '#059669', fontWeight: 'bold', textDecoration: 'underline' }}>
               📄 車検証PDFを開く
