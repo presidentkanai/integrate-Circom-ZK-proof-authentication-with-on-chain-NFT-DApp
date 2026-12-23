@@ -5,7 +5,9 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "test:zk": "node circuits/test.mjs",
+    "test:google": "node --experimental-strip-types tests/google-id-token.test.mjs"
   },
   "dependencies": {
     "@rainbow-me/rainbowkit": "^2.2.10",
